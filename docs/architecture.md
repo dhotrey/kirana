@@ -6,6 +6,7 @@ Kirana is a FastAPI chat UI backed by a LangGraph agent. The agent calls tools f
 
 - `app/main.py` serves the FastAPI app and static chat UI from `app/index.html`.
 - `app/chat/service.py` owns the LangGraph chat graph, conversation persistence, streaming SSE responses, image-upload handling, rate-limit retries, and Logfire spans.
+- Model aliases resolve to gateway identifiers in `app/config.toml`. `app/chat/gateway.py` routes Gemini/Google models through a dedicated in-agent tool loop; other models use LangGraph’s `ToolNode` (see below).
 - Chat history is stored locally in `db.sqlite` through LangGraph's SQLite checkpointer. Conversation metadata is stored in a local `conversations` table.
 - Models are configured in `app/config.toml` and called through Cloudflare AI Gateway via `app/chat/gateway.py`.
 - The active tools are registered in the graph from `app/tools/finance.py` and `app/tools/vectorize.py`.
@@ -45,9 +46,20 @@ flowchart TD
     Final --> Stats["Serialize final SSE end event<br/>response + tokens + latency + tools"]
 ```
 
+## Model routing and tool execution
+
+The compiled graph always has `agent` and `tools` nodes, but the `agent` node branches on the selected model (`model_routes_via_gemini` in `app/chat/gateway.py`):
+
+| Model family | Tool execution | Why |
+|---|---|---|
+| Gemini / `google-ai-studio` identifiers | Up to three tool rounds inside `_gemini_agent_response`, then a final synthesis call without tools | Replaying Gemini function-call parts through the OpenAI-compatible LangGraph `ToolNode` can fail when the API expects `thought_signature` metadata. |
+| Other aliases (e.g. Mistral) | Standard LangGraph loop: `agent` → `tools_condition` → `ToolNode` → `agent` | OpenAI-compatible tool messages work with `ToolNode`. |
+
+Gemini requests also honor `GeminiRateLimiter` (`gemini_min_interval_seconds` in `app/config.toml`) before streaming starts. Executed tool names are recorded on the assistant message (`kirana_tool_names`) so SSE stats match the Gemini path.
+
 ## Implemented Tools
 
-- `query_finance_db`: runs validated read-only SQLite `SELECT` queries against the Cloudflare D1 finance database. It only allows known finance tables/views and blocks write or schema-changing statements.
+- `query_finance_db`: runs validated read-only SQLite `SELECT` queries against the Cloudflare D1 finance database (`validate_finance_sql` in `app/tools/finance.py`). Constraints: single `SELECT` only; no SQL comments; only tables/views in the allowlist; **receipt tables must not appear in the same query as Splitwise/accounting tables** (`splits`, `me_expenses`, `roommate*_expenses`) — the agent must query each side separately and reconcile in natural language; results cap at 100 rows with a `truncated` flag in the JSON tool response.
 - `embed_receipt_query`: embeds a natural-language retrieval query with `Qwen/Qwen3-VL-Embedding-2B` and stores the vector in an in-memory per-process cache.
 - `search_receipt_vectors`: searches the receipt-summary Vectorize index with optional metadata filters for `receipt_id`, `store_name`, and `date`.
 - `search_item_vectors`: searches the item-name Vectorize index. This is the main retrieval path for uploaded image questions and fuzzy item matching.
