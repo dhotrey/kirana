@@ -45,9 +45,21 @@ flowchart TD
     Final --> Stats["Serialize final SSE end event<br/>response + tokens + latency + tools"]
 ```
 
+## Agent execution paths
+
+Model routing is keyed off the Cloudflare AI Gateway model identifier (`app/chat/gateway.py`). Identifiers whose name contains `gemini` or `google-ai-studio` use a **Gemini in-agent tool loop**; all other configured models use the **LangGraph `ToolNode` loop** shown in the diagram above.
+
+| Path | When | Behavior |
+|---|---|---|
+| LangGraph tools | Non-Gemini models with `tools_enabled` | `bind_tools` on the chat model; `tools_condition` routes tool calls to `ToolNode`; tool results return to the agent node until the model stops requesting tools. |
+| Gemini tools | Gemini / Google AI Studio identifiers with `tools_enabled` | `_gemini_agent_response` runs inside the agent node: up to three tool-request rounds with local `ainvoke` on registered tools, then a final synthesis call without tools bound. Tool names are tracked for SSE `end` stats. This avoids replaying Gemini function-call parts through the OpenAI-compatible LangGraph tool loop (which can fail when Gemini requires `thought_signature` metadata). |
+| No tools | `tools_enabled: false` | Single model call with system prompt and thread messages only (plain-LLM baseline). |
+
+Gemini chat turns also honor `[kirana].gemini_min_interval_seconds` via an in-process rate limiter before streaming starts (`ChatService.chat_stream`).
+
 ## Implemented Tools
 
-- `query_finance_db`: runs validated read-only SQLite `SELECT` queries against the Cloudflare D1 finance database. It only allows known finance tables/views and blocks write or schema-changing statements.
+- `query_finance_db`: runs validated read-only SQLite `SELECT` queries against the Cloudflare D1 finance database. Validation lives in `validate_finance_sql` (`app/tools/finance.py`): one statement, `SELECT` only, no SQL comments, allowlisted tables/views, at most `MAX_RESULT_ROWS` (100) returned rows, and **no single query that references both `receipts` and Splitwise accounting tables** (`splits`, `me_expenses`, `roommate1_expenses`, `roommate2_expenses`). For questions that need receipt totals and personal Splitwise share, the agent should query each side separately and reconcile in the answer.
 - `embed_receipt_query`: embeds a natural-language retrieval query with `Qwen/Qwen3-VL-Embedding-2B` and stores the vector in an in-memory per-process cache.
 - `search_receipt_vectors`: searches the receipt-summary Vectorize index with optional metadata filters for `receipt_id`, `store_name`, and `date`.
 - `search_item_vectors`: searches the item-name Vectorize index. This is the main retrieval path for uploaded image questions and fuzzy item matching.
