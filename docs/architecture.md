@@ -10,6 +10,21 @@ Kirana is a FastAPI chat UI backed by a LangGraph agent. The agent calls tools f
 - Models are configured in `app/config.toml` and called through Cloudflare AI Gateway via `app/chat/gateway.py`.
 - The active tools are registered in the graph from `app/tools/finance.py` and `app/tools/vectorize.py`.
 
+## Model routing (Gemini vs ToolNode)
+
+Gateway model identifiers are classified in `app/chat/gateway.py` with `model_routes_via_gemini`: names containing `gemini` or `google-ai-studio` use the Gemini path.
+
+| Path | When | Tool execution |
+|---|---|---|
+| LangGraph `ToolNode` | Non-Gemini aliases (for example `mistral`) with `tools_enabled` | `agent` binds tools → `tools_condition` → `ToolNode` → back to `agent` until the model stops requesting tools. |
+| In-agent Gemini loop | Gemini aliases with `tools_enabled` | `_agent_node` calls `_gemini_agent_response` and returns a single assistant message; the graph’s `ToolNode` is not used for that turn. |
+
+The Gemini loop (`app/chat/service.py`) runs up to three tool rounds: each round calls the model with `bind_tools`, executes requested tools into plain-text `ToolMessage` content, and appends them to the message list. If the model returns without tool calls, that reply is final. After three tool rounds, a synthesis call without bound tools asks the model to answer from accumulated tool text. Recorded tool names are attached in `kirana_tool_names` on the assistant message for SSE stats.
+
+This split exists because replaying Gemini function-call parts through the OpenAI-compatible LangGraph `ToolNode` can fail when the provider expects `thought_signature` metadata on tool rounds.
+
+Chat and ingestion both honor `GeminiRateLimiter` (`app/ingestion/rate_limit.py`) using `[ingestion].gemini_min_interval_seconds` from `app/config.toml` in addition to HTTP 429 backoff (`RATE_LIMIT_RETRY_DELAYS_SECONDS`).
+
 ```mermaid
 flowchart TD
     User["User chat turn<br/>/api/chat/stream or /api/chat/image/stream"] --> Prep["ChatService.chat_stream<br/>validate model, ensure conversation,<br/>emit start event"]
@@ -47,7 +62,11 @@ flowchart TD
 
 ## Implemented Tools
 
-- `query_finance_db`: runs validated read-only SQLite `SELECT` queries against the Cloudflare D1 finance database. It only allows known finance tables/views and blocks write or schema-changing statements.
+- `query_finance_db`: runs validated read-only SQLite `SELECT` queries against the Cloudflare D1 finance database (`validate_finance_sql` in `app/tools/finance.py`). Rules enforced before D1 execution:
+  - Single `SELECT` only; no SQL comments; at most one statement (no extra `;`).
+  - Only tables/views in `receipts`, `receipt_items`, `splits`, `me_expenses`, `roommate1_expenses`, `roommate2_expenses`.
+  - **Do not combine `receipts` with Splitwise/accounting tables** (`splits` or the `*_expenses` views) in one query. Query receipt totals and personal-share accounting separately, then reconcile in the answer.
+  - Results cap at 100 rows (`truncated: true` when more rows exist).
 - `embed_receipt_query`: embeds a natural-language retrieval query with `Qwen/Qwen3-VL-Embedding-2B` and stores the vector in an in-memory per-process cache.
 - `search_receipt_vectors`: searches the receipt-summary Vectorize index with optional metadata filters for `receipt_id`, `store_name`, and `date`.
 - `search_item_vectors`: searches the item-name Vectorize index. This is the main retrieval path for uploaded image questions and fuzzy item matching.
