@@ -56,6 +56,23 @@ flowchart TD
 
 `ChatService` embeds the upload before the graph runs and places the resulting `embedding_key` in the `HumanMessage` text (`app/chat/service.py`). The model never receives raw pixels in chat. For those turns, retrieval is **`search_item_vectors` → `query_finance_db`**, not `embed_receipt_query` + `search_receipt_vectors` (receipt-summary search is for semantic trip themes from text, using keys produced by `embed_receipt_query`).
 
+## Model routing and tool execution
+
+All chat models call through Cloudflare AI Gateway (`app/chat/gateway.py`). Identifiers containing `gemini` or `google-ai-studio` are treated as Gemini routes via `model_routes_via_gemini`.
+
+| Path | When | Behavior |
+|---|---|---|
+| LangGraph `ToolNode` | Non-Gemini models with `tools_enabled` | Standard LangChain tool binding: the agent node may emit tool calls, `tools_condition` routes to `ToolNode`, tool results return to the agent node until the model finishes without tool calls. |
+| In-agent Gemini loop | Gemini models with `tools_enabled` | `_gemini_agent_response` in `app/chat/service.py` runs up to three tool rounds inside the agent node: invoke with bound tools, execute each tool with `ainvoke`, append plain-text `ToolMessage` results, then either return a no-tool answer or issue a final synthesis call without tools. The compiled graph still has a `ToolNode`, but Gemini turns do not rely on it for tool replay. |
+
+Gemini uses the in-agent loop because replaying Gemini function-call parts through the OpenAI-compatible LangGraph tool loop can fail when the provider expects `thought_signature` metadata on function-call chunks. Mistral and other OpenAI-compat routes keep the LangGraph loop.
+
+Constraints shared by both paths:
+
+- `tools_enabled: false` skips tool binding for ablation baselines.
+- Tool names invoked in a turn are attached on the final `AIMessage` as `kirana_tool_names` for stats serialization.
+- Rate-limit retries and `GeminiRateLimiter` (ingestion interval from config) apply to gateway calls on either path.
+
 ## Finance Store
 
 Cloudflare D1 stores the structured finance data:
