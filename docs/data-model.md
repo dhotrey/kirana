@@ -144,6 +144,20 @@ item:<first-32-hex-chars>
 
 Use this index for uploaded item-image questions and fuzzy item matching, then confirm matches against `receipt_items` joined to `receipts`.
 
+## `query_finance_db` SQL rules
+
+The chat tool validates every SELECT before D1 execution (`validate_finance_sql` in `app/tools/finance.py`). These rules are enforced in code, not only in prompts:
+
+| Rule | Detail |
+|---|---|
+| Statement shape | Single read-only `SELECT`; no semicolon-separated batches, block comments, or `--` line comments. |
+| Allowed relations | `receipts`, `receipt_items`, `splits`, `me_expenses`, `roommate1_expenses`, `roommate2_expenses` only. |
+| Receipt vs. Splitwise | A query cannot reference both `receipts` and any Splitwise/accounting table (`splits` or `*_expenses` views) in one statement. Use separate queries and reconcile in the assistant answer. |
+| Result cap | At most 100 rows are returned; larger result sets are truncated with `truncated: true` in the tool JSON. |
+| Money | Amounts are integer cents in D1; convert to dollars inside SQL, e.g. `ROUND(SUM(total_cents) / 100.0, 2)`. |
+
+There is no foreign key between `receipts` and `splits` in D1. Receipt evidence and Splitwise shares are independent surfaces linked only at answer time.
+
 ## Local SQLite
 
 The local chat database path is configured as `kirana.chat_db_path`, currently `db.sqlite`.
